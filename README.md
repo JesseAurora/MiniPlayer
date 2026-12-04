@@ -1,18 +1,26 @@
 # MiniPlayer
 
-A simple offline music player for macOS: frosted-glass window, remembers your
-last song, in-order or shuffle, and global keys that work from any app.
+A simple offline music player for macOS. Frosted-glass window: song details on
+the left, song list on the right, global key hints on top. Remembers your last
+song, plays in order or shuffled.
 
-## Keys
+## Global keys (work from any app)
 
 | Keys | Action |
 |---|---|
-| Ctrl+Opt+P | play / pause |
-| Ctrl+Opt+Right / Left | next / previous |
-| Ctrl+Opt+Up / Down | volume up / down |
-| F7 / F8 / F9 | previous / play-pause / next (needs Accessibility permission) |
+| fn + P | play / pause |
+| fn + Left | previous song |
+| fn + Right | next song |
+| F7 / F8 / F9 | previous / play-pause / next |
 
-The bottom of the window shows which keys are active.
+They need the **Accessibility** permission (macOS asks once). If it still says
+"Not active yet" after you allowed it, also add MiniPlayer under
+Privacy & Security > **Input Monitoring**.
+
+Good to know: on a Mac keyboard, fn + Left / Right is delivered as the
+**Home / End** key, so those two keys are taken over while MiniPlayer runs
+(plain arrow keys are never touched). The top bar shows "last fn key: ..." so
+you can see what your keyboard sends.
 
 ## Try it locally (optional, needs Xcode command line tools)
 
@@ -39,14 +47,15 @@ The bottom of the window shows which keys are active.
 1. Open the DMG, drag MiniPlayer into Applications.
 2. Right-click the app -> **Open** -> **Open** (it is unsigned, so macOS asks once).
 3. Click **Open Folder...** and pick your music folder.
-4. Allow **Accessibility** when asked, so the F7/F8/F9 media keys work.
+4. Allow **Accessibility** when asked.
 
-If the media keys stop working after installing a new build, remove MiniPlayer
-from System Settings > Privacy & Security > Accessibility and add it again.
+If the keys stop working after installing a new build, remove MiniPlayer from
+System Settings > Privacy & Security > Accessibility and add it again.
 
 ## Files
 
 - `main.swift` - the whole app
 - `icon.png` - 1024px app icon (the workflow turns it into AppIcon.icns)
-- `make_icon.py` - optional, redraws icon.png (needs Pillow + numpy)
+- `icon_source.png`, `make_icon.py` - optional: rebuilds icon.png from your picture
+  (needs Pillow + numpy: `python3 make_icon.py`)
 - `.github/workflows/build-dmg.yml` - builds MiniPlayer.app and MiniPlayer.dmg

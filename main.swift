@@ -1,24 +1,39 @@
-// MiniPlayer: a simple offline mp3 player for macOS.
-// Frosted-glass window, remembers your last song, in-order or shuffle,
-// and global keys that work from any app.
+// MiniPlayer: a simple offline music player for macOS.
+// Frosted-glass window: song details on the left, song list on the right,
+// global key hints on top. Remembers your last song. In-order or shuffle.
 //
 // Build:  swiftc -O main.swift -o MiniPlayer
 // Run:    ./MiniPlayer
 //
-// Global hotkeys (Ctrl+Opt + key):
-//   P  play/pause   Right  next   Left  previous   Up/Down  volume
-// Keyboard media keys (F7 / F8 / F9) also work once you allow
-// MiniPlayer in System Settings > Privacy & Security > Accessibility.
+// Global keys (work from any app; need the Accessibility permission, granted once):
+//   fn + P        play / pause
+//   fn + Left     previous song
+//   fn + Right    next song
+// The keyboard media keys (F7 / F8 / F9) work too.
+//
+// NOTE: on a Mac keyboard, fn + Left / Right is delivered as the Home / End key,
+// so those two keys are taken over while MiniPlayer runs. Plain arrow keys are
+// never touched.
 
 import AppKit
+import ApplicationServices
 import AVFoundation
-import Carbon
 import MediaPlayer
 import SwiftUI
 
+let accent = Color(red: 0.93, green: 0.35, blue: 0.55)       // pink from the icon
+let accentSoft = Color(red: 0.96, green: 0.66, blue: 0.58)   // peach end of the gradient
+
 enum PlayMode: String {
     case sequential  // play the list in order, loop at the end
-    case shuffle     // random next track
+    case shuffle     // random next song
+}
+
+struct TrackInfo {
+    var title: String
+    var artist: String? = nil
+    var album: String? = nil
+    var artwork: NSImage? = nil
 }
 
 // MARK: - Player
@@ -26,11 +41,12 @@ enum PlayMode: String {
 final class Player: NSObject, ObservableObject, AVAudioPlayerDelegate {
     @Published var tracks: [URL] = []
     @Published var currentIndex: Int? = nil
+    @Published var info = TrackInfo(title: "Nothing playing")
     @Published var isPlaying = false
     @Published var position: Double = 0
     @Published var duration: Double = 0
-    @Published var hotkeyStatus = ""
-    @Published var mediaKeyStatus = ""
+    @Published var keysActive = false      // global keys are on
+    @Published var lastFnKey = ""          // last fn+key seen (handy for debugging)
 
     @Published var volume: Double = 0.8 {
         didSet {
@@ -47,7 +63,7 @@ final class Player: NSObject, ObservableObject, AVAudioPlayerDelegate {
     private var audio: AVAudioPlayer?
     private var timer: Timer?
     private var tickCount = 0
-    private var history: [Int] = []  // played tracks, so "previous" works in shuffle mode
+    private var history: [Int] = []  // played songs, so "previous" works in shuffle mode
     private let defaults = UserDefaults.standard
     private let audioExtensions: Set<String> = ["mp3", "m4a", "aac", "wav", "aiff", "flac"]
 
@@ -64,10 +80,7 @@ final class Player: NSObject, ObservableObject, AVAudioPlayerDelegate {
         }
     }
 
-    var currentTitle: String {
-        guard let i = currentIndex, tracks.indices.contains(i) else { return "Nothing playing" }
-        return tracks[i].deletingPathExtension().lastPathComponent
-    }
+    var currentTitle: String { info.title }
 
     // MARK: Library
 
@@ -135,6 +148,7 @@ final class Player: NSObject, ObservableObject, AVAudioPlayerDelegate {
             duration = p.duration
             position = p.currentTime
             isPlaying = autoplay
+            loadInfo(for: tracks[index])
             startTimer()
             updateNowPlaying()
             saveSession()
@@ -207,13 +221,38 @@ final class Player: NSObject, ObservableObject, AVAudioPlayerDelegate {
         position = time
     }
 
-    func changeVolume(by delta: Double) {
-        volume = min(1, max(0, volume + delta))
-    }
-
     // Auto-advance when a song ends (respects in-order / shuffle).
     func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
         DispatchQueue.main.async { self.next() }
+    }
+
+    // MARK: Song details (title / artist / album / cover art from the file's tags)
+
+    private func loadInfo(for url: URL) {
+        let fallback = url.deletingPathExtension().lastPathComponent
+        info = TrackInfo(title: fallback)
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let asset = AVURLAsset(url: url)
+            let meta = asset.commonMetadata
+            func item(_ id: AVMetadataIdentifier) -> AVMetadataItem? {
+                AVMetadataItem.metadataItems(from: meta, filteredByIdentifier: id).first
+            }
+            let title = item(.commonIdentifierTitle)?.stringValue
+            let artist = item(.commonIdentifierArtist)?.stringValue
+            let album = item(.commonIdentifierAlbumName)?.stringValue
+            var art: NSImage? = nil
+            if let data = item(.commonIdentifierArtwork)?.dataValue { art = NSImage(data: data) }
+
+            DispatchQueue.main.async {
+                guard let self = self,
+                      let i = self.currentIndex, self.tracks.indices.contains(i),
+                      self.tracks[i] == url else { return }  // user already skipped on
+                let t = (title?.isEmpty == false) ? title! : fallback
+                self.info = TrackInfo(title: t, artist: artist, album: album, artwork: art)
+                self.updateNowPlaying()
+            }
+        }
     }
 
     // MARK: Helpers
@@ -228,7 +267,7 @@ final class Player: NSObject, ObservableObject, AVAudioPlayerDelegate {
         }
     }
 
-    // Fallback for media keys when the Accessibility tap below isn't enabled.
+    // Fallback for media keys when the global key tap below isn't enabled yet.
     private func setupMediaCommands() {
         let cc = MPRemoteCommandCenter.shared()
         _ = cc.togglePlayPauseCommand.addTarget { [weak self] _ in self?.togglePlayPause(); return .success }
@@ -246,7 +285,8 @@ final class Player: NSObject, ObservableObject, AVAudioPlayerDelegate {
 
     private func updateNowPlaying() {
         MPNowPlayingInfoCenter.default().nowPlayingInfo = [
-            MPMediaItemPropertyTitle: currentTitle,
+            MPMediaItemPropertyTitle: info.title,
+            MPMediaItemPropertyArtist: info.artist ?? "",
             MPMediaItemPropertyPlaybackDuration: duration,
             MPNowPlayingInfoPropertyElapsedPlaybackTime: audio?.currentTime ?? 0,
         ]
@@ -254,84 +294,36 @@ final class Player: NSObject, ObservableObject, AVAudioPlayerDelegate {
     }
 }
 
-// MARK: - Global hotkeys (Carbon; no permission needed)
+// MARK: - Global keys: fn+P / fn+Left / fn+Right and the F7-F9 media keys
+//
+// One event tap handles both. It needs the Accessibility permission.
+//
+// How fn works on a Mac keyboard:
+//  - fn + P      -> a normal "P" key event with the fn flag set.
+//  - fn + Left   -> the keyboard sends Home  (key code 115).
+//  - fn + Right  -> the keyboard sends End   (key code 119).
+//  - plain arrow keys ALSO carry the fn flag, so we never match key codes
+//    123/124 (the arrows); that would hijack every arrow key on the system.
 
-final class HotKeys {
-    static let shared = HotKeys()
-    fileprivate var handlers: [UInt32: () -> Void] = [:]
-    private var refs: [EventHotKeyRef?] = []
-    private var installed = false
+final class GlobalKeys {
+    static let shared = GlobalKeys()
 
-    /// Returns false if macOS refused, usually because another app already
-    /// owns that key combination (e.g. Rectangle uses Ctrl+Opt+Arrows).
-    func register(keyCode: Int, modifiers: Int, action: @escaping () -> Void) -> Bool {
-        installHandlerIfNeeded()
-        let id = UInt32(handlers.count + 1)
-        var ref: EventHotKeyRef?
-        let hotKeyID = EventHotKeyID(signature: OSType(0x4D50_3350), id: id)  // 'MP3P'
-        let status = RegisterEventHotKey(
-            UInt32(keyCode), UInt32(modifiers), hotKeyID, GetApplicationEventTarget(), 0, &ref)
-        if status != noErr {
-            NSLog("RegisterEventHotKey failed for keyCode \(keyCode): OSStatus \(status)")
-            return false
-        }
-        handlers[id] = action
-        refs.append(ref)
-        return true
-    }
+    enum Action { case playPause, next, previous }
 
-    private func installHandlerIfNeeded() {
-        guard !installed else { return }
-        installed = true
-        var spec = EventTypeSpec(
-            eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
-        InstallEventHandler(
-            GetApplicationEventTarget(),
-            { _, event, _ -> OSStatus in
-                var hotKeyID = EventHotKeyID()
-                GetEventParameter(
-                    event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID),
-                    nil, MemoryLayout<EventHotKeyID>.size, nil, &hotKeyID)
-                DispatchQueue.main.async { HotKeys.shared.handlers[hotKeyID.id]?() }
-                return noErr
-            }, 1, &spec, nil, nil)
-    }
-}
-
-// MARK: - Keyboard media keys (F7 / F8 / F9)
-// macOS only delivers these to apps that ask for them through an event tap,
-// which needs the Accessibility permission. Without it, the keys go to
-// Music.app (or do nothing), which is why they seem "dead" in other players.
-
-final class MediaKeyTap {
-    static let shared = MediaKeyTap()
-    var onKey: ((Int) -> Void)?  // 16 = play/pause, 17 = next, 18 = previous
+    var onAction: ((Action) -> Void)?
+    var onFnKey: ((Int) -> Void)?
     fileprivate var tap: CFMachPort?
 
     /// Returns false while macOS refuses (permission not granted yet).
     func start() -> Bool {
         if tap != nil { return true }
-        let mask = CGEventMask(1 << 14)  // NX_SYSDEFINED events carry media keys
+        // keyDown (10) | keyUp (11) | NX_SYSDEFINED (14, carries the media keys)
+        let mask = CGEventMask((1 << 10) | (1 << 11) | (1 << 14))
         guard let t = CGEvent.tapCreate(
             tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap,
             eventsOfInterest: mask,
             callback: { _, type, event, _ in
-                if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-                    if let t = MediaKeyTap.shared.tap { CGEvent.tapEnable(tap: t, enable: true) }
-                    return Unmanaged.passUnretained(event)
-                }
-                guard type.rawValue == 14,
-                      let ns = NSEvent(cgEvent: event),
-                      ns.subtype.rawValue == 8
-                else { return Unmanaged.passUnretained(event) }
-
-                let keyCode = (ns.data1 & 0xFFFF_0000) >> 16
-                let keyDown = ((ns.data1 & 0xFF00) >> 8) == 0xA
-                guard keyCode == 16 || keyCode == 17 || keyCode == 18 else {
-                    return Unmanaged.passUnretained(event)
-                }
-                if keyDown { DispatchQueue.main.async { MediaKeyTap.shared.onKey?(keyCode) } }
-                return nil  // swallow it so Music.app doesn't launch
+                GlobalKeys.shared.handle(type: type, event: event)
             },
             userInfo: nil)
         else { return false }
@@ -342,6 +334,63 @@ final class MediaKeyTap {
         CGEvent.tapEnable(tap: t, enable: true)
         return true
     }
+
+    fileprivate func handle(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
+        let pass = Unmanaged.passUnretained(event)
+
+        switch type {
+        case .tapDisabledByTimeout, .tapDisabledByUserInput:
+            if let t = tap { CGEvent.tapEnable(tap: t, enable: true) }
+            return pass
+
+        case .keyDown, .keyUp:
+            let flags = event.flags
+            guard flags.contains(.maskSecondaryFn) else { return pass }
+            let others: CGEventFlags = [.maskCommand, .maskControl, .maskAlternate, .maskShift]
+            guard flags.intersection(others).isEmpty else { return pass }  // exactly "fn + key"
+
+            let code = Int(event.getIntegerValueField(.keyboardEventKeycode))
+            let isDown = (type == .keyDown)
+            let isRepeat = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
+
+            if isDown && !isRepeat {
+                DispatchQueue.main.async { GlobalKeys.shared.onFnKey?(code) }
+            }
+
+            let action: Action?
+            switch code {
+            case 35: action = .playPause   // P
+            case 115: action = .previous   // Home (fn + Left)
+            case 119: action = .next       // End  (fn + Right)
+            default: action = nil
+            }
+            guard let a = action else { return pass }
+
+            if isDown && !isRepeat {
+                DispatchQueue.main.async { GlobalKeys.shared.onAction?(a) }
+            }
+            return nil  // swallow it so the app in front doesn't type a "p" or jump to Home/End
+
+        default:
+            // Media keys: F7 / F8 / F9 (16 = play/pause, 17 = next, 18 = previous)
+            guard type.rawValue == 14,
+                  let ns = NSEvent(cgEvent: event),
+                  ns.subtype.rawValue == 8 else { return pass }
+
+            let keyCode = (ns.data1 & 0xFFFF_0000) >> 16
+            let keyDown = ((ns.data1 & 0xFF00) >> 8) == 0xA
+            let action: Action?
+            switch keyCode {
+            case 16: action = .playPause
+            case 17: action = .next
+            case 18: action = .previous
+            default: action = nil
+            }
+            guard let a = action else { return pass }
+            if keyDown { DispatchQueue.main.async { GlobalKeys.shared.onAction?(a) } }
+            return nil  // swallow it so Music.app doesn't launch
+        }
+    }
 }
 
 // MARK: - UI
@@ -351,22 +400,125 @@ func formatTime(_ t: Double) -> String {
     return String(format: "%d:%02d", s / 60, s % 60)
 }
 
-struct ContentView: View {
+func fnKeyName(_ code: Int) -> String {
+    switch code {
+    case 35: return "P"
+    case 115: return "Home"
+    case 119: return "End"
+    default: return "key \(code)"
+    }
+}
+
+struct KeyCap: View {
+    let text: String
+    var body: some View {
+        Text(text)
+            .font(.system(size: 11, weight: .semibold, design: .rounded))
+            .padding(.horizontal, 7)
+            .padding(.vertical, 3)
+            .background(RoundedRectangle(cornerRadius: 5).fill(Color.white.opacity(0.16)))
+    }
+}
+
+struct Hint: View {
+    let keys: [String]
+    let label: String
+    var body: some View {
+        HStack(spacing: 4) {
+            ForEach(Array(keys.enumerated()), id: \.offset) { i, k in
+                if i > 0 { Text("+").font(.system(size: 10)).foregroundColor(.secondary) }
+                KeyCap(text: k)
+            }
+            Text(label)
+                .font(.system(size: 12))
+                .foregroundColor(.secondary)
+                .padding(.leading, 3)
+        }
+    }
+}
+
+/// Top bar: the global key instructions.
+struct KeyHintBar: View {
     @ObservedObject var player: Player
+    var body: some View {
+        VStack(spacing: 2) {
+            HStack(spacing: 20) {
+                Text("Global keys")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundColor(.secondary)
+                Hint(keys: ["fn", "P"], label: "Play / Pause")
+                Hint(keys: ["fn", "←"], label: "Previous")
+                Hint(keys: ["fn", "→"], label: "Next")
+                Spacer()
+                if !player.lastFnKey.isEmpty {
+                    Text("last fn key: \(player.lastFnKey)")
+                        .font(.system(size: 10))
+                        .foregroundColor(.secondary.opacity(0.7))
+                }
+            }
+            if !player.keysActive {
+                Text("Not active yet: allow MiniPlayer in System Settings › Privacy & Security › Accessibility")
+                    .font(.system(size: 11))
+                    .foregroundColor(.orange)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+        .padding(.leading, 78)   // clear the window buttons
+        .padding(.trailing, 16)
+        .padding(.vertical, 8)
+        .frame(minHeight: 38)
+    }
+}
+
+struct Artwork: View {
+    let image: NSImage?
+    var body: some View {
+        ZStack {
+            if let image = image {
+                Image(nsImage: image).resizable().scaledToFill()
+            } else {
+                LinearGradient(colors: [accentSoft, accent], startPoint: .leading, endPoint: .trailing)
+                Image(systemName: "music.note")
+                    .font(.system(size: 84, weight: .semibold))
+                    .foregroundColor(Color.white.opacity(0.95))
+            }
+        }
+        .frame(width: 210, height: 210)
+        .clipShape(RoundedRectangle(cornerRadius: 24))
+        .shadow(color: Color.black.opacity(0.35), radius: 14, y: 8)
+    }
+}
+
+/// Left side: details of the current song + controls.
+struct DetailPane: View {
+    @ObservedObject var player: Player
+
+    var trackLine: String {
+        guard let i = player.currentIndex, player.tracks.indices.contains(i) else { return "" }
+        return "Song \(i + 1) of \(player.tracks.count) · \(player.tracks[i].pathExtension.uppercased())"
+    }
 
     var body: some View {
         VStack(spacing: 14) {
-            // Now playing
-            VStack(spacing: 4) {
-                Image(systemName: "music.note")
-                    .font(.system(size: 34, weight: .light))
-                    .opacity(0.8)
-                Text(player.currentTitle)
-                    .font(.system(size: 17, weight: .semibold))
+            Artwork(image: player.info.artwork)
+                .padding(.top, 6)
+
+            VStack(spacing: 3) {
+                Text(player.info.title)
+                    .font(.system(size: 18, weight: .bold))
                     .lineLimit(2)
                     .multilineTextAlignment(.center)
+                if let artist = player.info.artist, !artist.isEmpty {
+                    Text(artist).font(.system(size: 13)).foregroundColor(.secondary).lineLimit(1)
+                }
+                if let album = player.info.album, !album.isEmpty {
+                    Text(album).font(.system(size: 12)).foregroundColor(.secondary.opacity(0.8)).lineLimit(1)
+                }
+                Text(trackLine)
+                    .font(.system(size: 11))
+                    .foregroundColor(.secondary.opacity(0.7))
+                    .padding(.top, 2)
             }
-            .padding(.top, 18)
 
             // Seek bar
             VStack(spacing: 2) {
@@ -387,22 +539,23 @@ struct ContentView: View {
             }
 
             // Controls
-            HStack(spacing: 28) {
+            HStack(spacing: 26) {
                 Button(action: player.toggleMode) {
                     Image(systemName: player.playMode == .shuffle ? "shuffle" : "repeat")
-                        .font(.system(size: 18))
-                        .opacity(player.playMode == .shuffle ? 1 : 0.6)
+                        .font(.system(size: 17))
+                        .foregroundColor(player.playMode == .shuffle ? accent : Color.white.opacity(0.6))
                 }
                 .help(player.playMode == .shuffle ? "Shuffle (click for in-order)" : "In order (click for shuffle)")
 
                 Button(action: player.previous) { Image(systemName: "backward.fill").font(.system(size: 22)) }
                 Button(action: player.togglePlayPause) {
                     Image(systemName: player.isPlaying ? "pause.circle.fill" : "play.circle.fill")
-                        .font(.system(size: 48))
+                        .font(.system(size: 50))
+                        .foregroundColor(accent)
                 }
                 Button(action: player.next) { Image(systemName: "forward.fill").font(.system(size: 22)) }
 
-                Color.clear.frame(width: 18, height: 1)  // balances the mode button on the left
+                Color.clear.frame(width: 17, height: 1)  // balances the mode button on the left
             }
             .buttonStyle(.plain)
 
@@ -413,51 +566,106 @@ struct ContentView: View {
                 Image(systemName: "speaker.wave.3.fill").font(.caption)
             }
 
-            Divider().opacity(0.4)
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 22)
+        .padding(.bottom, 16)
+        .frame(width: 310)
+    }
+}
 
-            // Playlist
+/// Right side: the song list.
+struct ListPane: View {
+    @ObservedObject var player: Player
+
+    var body: some View {
+        VStack(spacing: 10) {
             HStack {
-                Text("\(player.tracks.count) tracks · \(player.playMode == .shuffle ? "Shuffle" : "In order")")
+                Text("Songs").font(.system(size: 15, weight: .semibold))
+                Text("\(player.tracks.count) · \(player.playMode == .shuffle ? "Shuffle" : "In order")")
                     .font(.caption)
                     .foregroundColor(.secondary)
                 Spacer()
                 Button("Open Folder…") { player.pickFolder() }
             }
 
-            ScrollView {
-                LazyVStack(spacing: 2) {
-                    ForEach(Array(player.tracks.enumerated()), id: \.offset) { i, url in
-                        HStack {
-                            Image(systemName: player.currentIndex == i && player.isPlaying ? "speaker.wave.2.fill" : "music.note")
-                                .frame(width: 18)
-                                .opacity(player.currentIndex == i ? 1 : 0.4)
-                            Text(url.deletingPathExtension().lastPathComponent)
-                                .lineLimit(1)
-                            Spacer()
+            if player.tracks.isEmpty {
+                Spacer()
+                Text("Choose a folder with your music to get started")
+                    .foregroundColor(.secondary)
+                Button("Open Folder…") { player.pickFolder() }
+                Spacer()
+            } else {
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        LazyVStack(spacing: 2) {
+                            ForEach(Array(player.tracks.enumerated()), id: \.offset) { i, url in
+                                row(i, url).id(i)
+                            }
                         }
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 6)
-                        .background(
-                            RoundedRectangle(cornerRadius: 8)
-                                .fill(Color.white.opacity(player.currentIndex == i ? 0.18 : 0)))
-                        .contentShape(Rectangle())
-                        .onTapGesture { player.play(i) }
+                    }
+                    .onAppear {
+                        DispatchQueue.main.async {
+                            if let i = player.currentIndex { proxy.scrollTo(i, anchor: .center) }
+                        }
+                    }
+                    .onChange(of: player.currentIndex) { i in
+                        if let i = i { withAnimation { proxy.scrollTo(i, anchor: .center) } }
                     }
                 }
             }
-
-            // Key status: tells you exactly what is and isn't working.
-            VStack(spacing: 2) {
-                Text(player.hotkeyStatus)
-                Text(player.mediaKeyStatus)
-            }
-            .font(.system(size: 10))
-            .foregroundColor(.secondary)
-            .multilineTextAlignment(.center)
         }
-        .padding(.horizontal, 18)
-        .padding(.bottom, 12)
-        .frame(minWidth: 360, minHeight: 560)
+        .padding(.horizontal, 16)
+        .padding(.top, 12)
+        .padding(.bottom, 14)
+    }
+
+    private func row(_ i: Int, _ url: URL) -> some View {
+        let isCurrent = player.currentIndex == i
+        return HStack(spacing: 10) {
+            ZStack {
+                if isCurrent && player.isPlaying {
+                    Image(systemName: "speaker.wave.2.fill").foregroundColor(accent)
+                } else if isCurrent {
+                    Image(systemName: "pause.fill").foregroundColor(accent)
+                } else {
+                    Text("\(i + 1)").foregroundColor(.secondary.opacity(0.7))
+                }
+            }
+            .font(.system(size: 11))
+            .frame(width: 26)
+
+            Text(url.deletingPathExtension().lastPathComponent)
+                .font(.system(size: 13, weight: isCurrent ? .semibold : .regular))
+                .foregroundColor(isCurrent ? accent : .primary)
+                .lineLimit(1)
+            Spacer()
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 7)
+        .background(
+            RoundedRectangle(cornerRadius: 8)
+                .fill(Color.white.opacity(isCurrent ? 0.12 : 0)))
+        .contentShape(Rectangle())
+        .onTapGesture { player.play(i) }
+    }
+}
+
+struct ContentView: View {
+    @ObservedObject var player: Player
+
+    var body: some View {
+        VStack(spacing: 0) {
+            KeyHintBar(player: player)
+            Divider().opacity(0.3)
+            HStack(spacing: 0) {
+                DetailPane(player: player)
+                Divider().opacity(0.3)
+                ListPane(player: player)
+            }
+        }
+        .accentColor(accent)
+        .frame(minWidth: 800, minHeight: 520)
     }
 }
 
@@ -479,7 +687,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let host = NSHostingView(rootView: ContentView(player: player))
 
         window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 380, height: 660),
+            contentRect: NSRect(x: 0, y: 0, width: 880, height: 560),
             styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
             backing: .buffered, defer: false)
         window.contentView = glass
@@ -497,8 +705,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
 
-        setupHotKeys()
-        setupMediaKeys()
+        setupGlobalKeys()
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -507,47 +714,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
 
-    // Ctrl+Opt + P / arrows
-    private func setupHotKeys() {
-        let mods = controlKey | optionKey
-        var failed: [String] = []
-        func reg(_ name: String, _ key: Int, _ action: @escaping () -> Void) {
-            if !HotKeys.shared.register(keyCode: key, modifiers: mods, action: action) { failed.append(name) }
-        }
-        reg("P", kVK_ANSI_P) { [player] in player.togglePlayPause() }
-        reg("→", kVK_RightArrow) { [player] in player.next() }
-        reg("←", kVK_LeftArrow) { [player] in player.previous() }
-        reg("↑", kVK_UpArrow) { [player] in player.changeVolume(by: 0.1) }
-        reg("↓", kVK_DownArrow) { [player] in player.changeVolume(by: -0.1) }
-
-        player.hotkeyStatus = failed.isEmpty
-            ? "Global keys ready: ⌃⌥P play/pause · ⌃⌥←/→ prev/next · ⌃⌥↑/↓ volume"
-            : "⌃⌥ + \(failed.joined(separator: " ")) is taken by another app (Rectangle? Raycast?)"
-    }
-
-    // F7 / F8 / F9 (needs the Accessibility permission, granted once)
-    private func setupMediaKeys() {
-        MediaKeyTap.shared.onKey = { [player] code in
-            switch code {
-            case 16: player.togglePlayPause()
-            case 17: player.next()
-            case 18: player.previous()
-            default: break
+    private func setupGlobalKeys() {
+        GlobalKeys.shared.onAction = { [player] action in
+            switch action {
+            case .playPause: player.togglePlayPause()
+            case .next: player.next()
+            case .previous: player.previous()
             }
         }
+        GlobalKeys.shared.onFnKey = { [player] code in
+            player.lastFnKey = fnKeyName(code)
+        }
 
+        // Shows the system "allow Accessibility" prompt if it hasn't been granted yet.
         let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
-        _ = AXIsProcessTrustedWithOptions(options)  // shows the system prompt if not allowed yet
+        _ = AXIsProcessTrustedWithOptions(options)
 
-        if MediaKeyTap.shared.start() {
-            player.mediaKeyStatus = "Media keys F7/F8/F9: on"
+        if GlobalKeys.shared.start() {
+            player.keysActive = true
             return
         }
-        player.mediaKeyStatus = "Media keys F7/F8/F9: allow MiniPlayer in Settings > Privacy & Security > Accessibility"
-        // Keep trying, so they start working right after you tick the box (no relaunch).
+        // Keep trying, so the keys start working right after you tick the box (no relaunch).
         Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] t in
-            if MediaKeyTap.shared.start() {
-                self?.player.mediaKeyStatus = "Media keys F7/F8/F9: on"
+            if GlobalKeys.shared.start() {
+                self?.player.keysActive = true
                 t.invalidate()
             }
         }
