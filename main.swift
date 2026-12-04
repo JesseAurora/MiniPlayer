@@ -6,15 +6,16 @@
 // Run:    ./MiniPlayer
 //
 // Global keys (work from any app; need the Accessibility permission, granted once):
-//   fn + Space    play / pause
-//   fn + Left     previous song
-//   fn + Right    next song
-//   fn + fn       show / bring MiniPlayer to front
+//   fn + Up       play / pause (delivered as Page Up)
+//   fn + Left     previous song (delivered as Home)
+//   fn + Right    next song (delivered as End)
+//   fn + Down     show / bring MiniPlayer to front (delivered as Page Down)
+//   (Also supports legacy fn + Space and double-tap fn if not intercepted by macOS Dictation/Globe)
 // The keyboard media keys (F7 / F8 / F9) work too.
 //
-// NOTE: on a Mac keyboard, fn + Left / Right is delivered as the Home / End key,
-// so those two keys are taken over while MiniPlayer runs. Plain arrow keys are
-// never touched.
+// NOTE: on a Mac keyboard, fn + Left / Right / Up / Down are delivered by hardware
+// as Home / End / Page Up / Page Down, so those four navigation keys are used while
+// MiniPlayer runs. Plain arrow keys are never touched.
 
 import AppKit
 import ApplicationServices
@@ -295,16 +296,18 @@ final class Player: NSObject, ObservableObject, AVAudioPlayerDelegate {
     }
 }
 
-// MARK: - Global keys: fn+Space / fn+Left / fn+Right, double fn, and F7-F9 media keys
+// MARK: - Global keys: fn+Up / fn+Down / fn+Left / fn+Right, plus F7-F9 media keys
 //
 // One event tap handles all of them. It needs the Accessibility permission.
 //
 // How fn works on a Mac keyboard:
-//  - fn + Space  -> a normal "Space" key event (key code 49) with the fn flag set.
-//  - fn + Left   -> the keyboard sends Home  (key code 115).
-//  - fn + Right  -> the keyboard sends End   (key code 119).
-//  - plain arrow keys ALSO carry the fn flag, so we never match key codes
-//    123/124 (the arrows); that would hijack every arrow key on the system.
+//  - fn + Left   -> hardware translates to Home      (key code 115)
+//  - fn + Right  -> hardware translates to End       (key code 119)
+//  - fn + Up     -> hardware translates to Page Up   (key code 116)
+//  - fn + Down   -> hardware translates to Page Down (key code 121)
+//  - Because macOS hijacks fn+Space (Input Source / Emoji) and double-fn (Dictation)
+//    at the WindowServer level before CGEventTap sees them, mapping all 4 controls
+//    to fn + Arrow keys bypasses OS interception completely.
 
 final class GlobalKeys {
     static let shared = GlobalKeys()
@@ -315,7 +318,7 @@ final class GlobalKeys {
     var onFnKey: ((Int) -> Void)?
     fileprivate var tap: CFMachPort?
 
-    // State for detecting double-tap fn
+    // State for optional double-tap fn (works if Dictation shortcut is disabled in System Settings)
     private var fnIsDown = false
     private var fnUsedWithOtherKey = false
     private var lastFnTapTime: TimeInterval = 0
@@ -369,7 +372,7 @@ final class GlobalKeys {
                 fnIsDown = false
                 if !fnUsedWithOtherKey {
                     let now = ProcessInfo.processInfo.systemUptime
-                    if now - lastFnTapTime < 0.35 {
+                    if now - lastFnTapTime < 0.45 {
                         lastFnTapTime = 0
                         DispatchQueue.main.async {
                             GlobalKeys.shared.onFnKey?(-1)
@@ -384,17 +387,22 @@ final class GlobalKeys {
 
         case .keyDown, .keyUp:
             let flags = event.flags
-            guard flags.contains(.maskSecondaryFn) else { return pass }
-
             let code = Int(event.getIntegerValueField(.keyboardEventKeycode))
-            // Ignore arrow keys (123...126) because macOS sets maskSecondaryFn on plain arrow presses
+
+            // Hardware-translated fn+Arrow keys (Home=115, PageUp=116, End=119, PageDown=121)
+            // Note: External keyboards or certain macOS versions may omit maskSecondaryFn on Home/End/PgUp/PgDn.
+            let isTranslatedFnArrow = [115, 116, 119, 121].contains(code)
+
+            guard flags.contains(.maskSecondaryFn) || isTranslatedFnArrow else { return pass }
+
+            // Ignore plain arrow keys (123...126) because macOS sets maskSecondaryFn on plain arrow presses
             if !(123...126).contains(code) {
                 fnUsedWithOtherKey = true
                 lastFnTapTime = 0
             }
 
             let others: CGEventFlags = [.maskCommand, .maskControl, .maskAlternate, .maskShift]
-            guard flags.intersection(others).isEmpty else { return pass }  // exactly "fn + key"
+            guard flags.intersection(others).isEmpty else { return pass }  // no Cmd/Ctrl/Opt/Shift
 
             let isDown = (type == .keyDown)
             let isRepeat = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
@@ -405,17 +413,18 @@ final class GlobalKeys {
 
             let action: Action?
             switch code {
-            case 49: action = .playPause   // Space
-            case 115: action = .previous   // Home (fn + Left)
-            case 119: action = .next       // End  (fn + Right)
-            default: action = nil
+            case 49, 116: action = .playPause   // Space (if not intercepted) OR Page Up (fn + Up)
+            case 115:     action = .previous    // Home (fn + Left)
+            case 119:     action = .next        // End (fn + Right)
+            case 121:     action = .showApp     // Page Down (fn + Down)
+            default:      action = nil
             }
             guard let a = action else { return pass }
 
             if isDown && !isRepeat {
                 DispatchQueue.main.async { GlobalKeys.shared.onAction?(a) }
             }
-            return nil  // swallow it so the app in front doesn't type a space or jump to Home/End
+            return nil  // swallow it so the app in front doesn't scroll or jump to Home/End/PgUp/PgDn
 
         default:
             // Media keys: F7 / F8 / F9 (16 = play/pause, 17 = next, 18 = previous)
@@ -448,11 +457,13 @@ func formatTime(_ t: Double) -> String {
 
 func fnKeyName(_ code: Int) -> String {
     switch code {
-    case -1: return "fn ×2"
-    case 49: return "Space"
-    case 115: return "Home"
-    case 119: return "End"
-    default: return "key \(code)"
+    case -1:  return "fn ×2"
+    case 49:  return "Space"
+    case 115: return "Home (fn+←)"
+    case 116: return "PgUp (fn+↑)"
+    case 119: return "End (fn+→)"
+    case 121: return "PgDn (fn+↓)"
+    default:  return "key \(code)"
     }
 }
 
@@ -493,10 +504,10 @@ struct KeyHintBar: View {
                 Text("Global keys")
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundColor(.secondary)
-                Hint(keys: ["fn", "Space"], label: "Play / Pause")
+                Hint(keys: ["fn", "↑"], label: "Play / Pause")
                 Hint(keys: ["fn", "←"], label: "Previous")
                 Hint(keys: ["fn", "→"], label: "Next")
-                Hint(keys: ["fn", "fn"], label: "Show")
+                Hint(keys: ["fn", "↓"], label: "Show")
                 Spacer()
                 if !player.lastFnKey.isEmpty {
                     Text("last fn: \(player.lastFnKey)")
