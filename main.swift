@@ -6,9 +6,10 @@
 // Run:    ./MiniPlayer
 //
 // Global keys (work from any app; need the Accessibility permission, granted once):
-//   fn + P        play / pause
+//   fn + Space    play / pause
 //   fn + Left     previous song
 //   fn + Right    next song
+//   fn + fn       show / bring MiniPlayer to front
 // The keyboard media keys (F7 / F8 / F9) work too.
 //
 // NOTE: on a Mac keyboard, fn + Left / Right is delivered as the Home / End key,
@@ -294,12 +295,12 @@ final class Player: NSObject, ObservableObject, AVAudioPlayerDelegate {
     }
 }
 
-// MARK: - Global keys: fn+P / fn+Left / fn+Right and the F7-F9 media keys
+// MARK: - Global keys: fn+Space / fn+Left / fn+Right, double fn, and F7-F9 media keys
 //
-// One event tap handles both. It needs the Accessibility permission.
+// One event tap handles all of them. It needs the Accessibility permission.
 //
 // How fn works on a Mac keyboard:
-//  - fn + P      -> a normal "P" key event with the fn flag set.
+//  - fn + Space  -> a normal "Space" key event (key code 49) with the fn flag set.
 //  - fn + Left   -> the keyboard sends Home  (key code 115).
 //  - fn + Right  -> the keyboard sends End   (key code 119).
 //  - plain arrow keys ALSO carry the fn flag, so we never match key codes
@@ -308,17 +309,22 @@ final class Player: NSObject, ObservableObject, AVAudioPlayerDelegate {
 final class GlobalKeys {
     static let shared = GlobalKeys()
 
-    enum Action { case playPause, next, previous }
+    enum Action { case playPause, next, previous, showApp }
 
     var onAction: ((Action) -> Void)?
     var onFnKey: ((Int) -> Void)?
     fileprivate var tap: CFMachPort?
 
+    // State for detecting double-tap fn
+    private var fnIsDown = false
+    private var fnUsedWithOtherKey = false
+    private var lastFnTapTime: TimeInterval = 0
+
     /// Returns false while macOS refuses (permission not granted yet).
     func start() -> Bool {
         if tap != nil { return true }
-        // keyDown (10) | keyUp (11) | NX_SYSDEFINED (14, carries the media keys)
-        let mask = CGEventMask((1 << 10) | (1 << 11) | (1 << 14))
+        // keyDown (10) | keyUp (11) | flagsChanged (12) | NX_SYSDEFINED (14, carries the media keys)
+        let mask = CGEventMask((1 << 10) | (1 << 11) | (1 << 12) | (1 << 14))
         guard let t = CGEvent.tapCreate(
             tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap,
             eventsOfInterest: mask,
@@ -343,13 +349,53 @@ final class GlobalKeys {
             if let t = tap { CGEvent.tapEnable(tap: t, enable: true) }
             return pass
 
+        case .flagsChanged:
+            let flags = event.flags
+            let others: CGEventFlags = [.maskCommand, .maskControl, .maskAlternate, .maskShift]
+            let hasFn = flags.contains(.maskSecondaryFn)
+            let hasOthers = !flags.intersection(others).isEmpty
+
+            if hasOthers {
+                fnUsedWithOtherKey = true
+                lastFnTapTime = 0
+            }
+
+            if hasFn && !fnIsDown {
+                // fn pressed down
+                fnIsDown = true
+                fnUsedWithOtherKey = hasOthers
+            } else if !hasFn && fnIsDown {
+                // fn released
+                fnIsDown = false
+                if !fnUsedWithOtherKey {
+                    let now = ProcessInfo.processInfo.systemUptime
+                    if now - lastFnTapTime < 0.35 {
+                        lastFnTapTime = 0
+                        DispatchQueue.main.async {
+                            GlobalKeys.shared.onFnKey?(-1)
+                            GlobalKeys.shared.onAction?(.showApp)
+                        }
+                    } else {
+                        lastFnTapTime = now
+                    }
+                }
+            }
+            return pass
+
         case .keyDown, .keyUp:
             let flags = event.flags
             guard flags.contains(.maskSecondaryFn) else { return pass }
+
+            let code = Int(event.getIntegerValueField(.keyboardEventKeycode))
+            // Ignore arrow keys (123...126) because macOS sets maskSecondaryFn on plain arrow presses
+            if !(123...126).contains(code) {
+                fnUsedWithOtherKey = true
+                lastFnTapTime = 0
+            }
+
             let others: CGEventFlags = [.maskCommand, .maskControl, .maskAlternate, .maskShift]
             guard flags.intersection(others).isEmpty else { return pass }  // exactly "fn + key"
 
-            let code = Int(event.getIntegerValueField(.keyboardEventKeycode))
             let isDown = (type == .keyDown)
             let isRepeat = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
 
@@ -359,7 +405,7 @@ final class GlobalKeys {
 
             let action: Action?
             switch code {
-            case 35: action = .playPause   // P
+            case 49: action = .playPause   // Space
             case 115: action = .previous   // Home (fn + Left)
             case 119: action = .next       // End  (fn + Right)
             default: action = nil
@@ -369,7 +415,7 @@ final class GlobalKeys {
             if isDown && !isRepeat {
                 DispatchQueue.main.async { GlobalKeys.shared.onAction?(a) }
             }
-            return nil  // swallow it so the app in front doesn't type a "p" or jump to Home/End
+            return nil  // swallow it so the app in front doesn't type a space or jump to Home/End
 
         default:
             // Media keys: F7 / F8 / F9 (16 = play/pause, 17 = next, 18 = previous)
@@ -402,7 +448,8 @@ func formatTime(_ t: Double) -> String {
 
 func fnKeyName(_ code: Int) -> String {
     switch code {
-    case 35: return "P"
+    case -1: return "fn ×2"
+    case 49: return "Space"
     case 115: return "Home"
     case 119: return "End"
     default: return "key \(code)"
@@ -442,16 +489,17 @@ struct KeyHintBar: View {
     @ObservedObject var player: Player
     var body: some View {
         VStack(spacing: 2) {
-            HStack(spacing: 20) {
+            HStack(spacing: 16) {
                 Text("Global keys")
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundColor(.secondary)
-                Hint(keys: ["fn", "P"], label: "Play / Pause")
+                Hint(keys: ["fn", "Space"], label: "Play / Pause")
                 Hint(keys: ["fn", "←"], label: "Previous")
                 Hint(keys: ["fn", "→"], label: "Next")
+                Hint(keys: ["fn", "fn"], label: "Show")
                 Spacer()
                 if !player.lastFnKey.isEmpty {
-                    Text("last fn key: \(player.lastFnKey)")
+                    Text("last fn: \(player.lastFnKey)")
                         .font(.system(size: 10))
                         .foregroundColor(.secondary.opacity(0.7))
                 }
@@ -715,11 +763,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
 
     private func setupGlobalKeys() {
-        GlobalKeys.shared.onAction = { [player] action in
+        GlobalKeys.shared.onAction = { [weak self, player] action in
             switch action {
             case .playPause: player.togglePlayPause()
             case .next: player.next()
             case .previous: player.previous()
+            case .showApp:
+                if let w = self?.window {
+                    if w.isMiniaturized { w.deminiaturize(nil) }
+                    w.makeKeyAndOrderFront(nil)
+                }
+                NSApp.activate(ignoringOtherApps: true)
             }
         }
         GlobalKeys.shared.onFnKey = { [player] code in
